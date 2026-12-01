@@ -1,0 +1,10 @@
+format foundation.lock/v1
+root fido2 0.1.0
+target linux
+package crypto 0.1.0 sha256:8d57056fe53b7cafe19d0f8f19dc126a37f576889b7eecbe81fb1359d110b8c3 registry foundation
+package linux 0.1.26 sha256:59cd8b020476dec01dd14f578c31f1d322ef7c8beed44c00c4396bd927efe855 registry foundation
+package texts 0.1.8 sha256:6999aabe097519d24cf86eb1a0a2dbbea285043c8decd09d258afaed91a6e938 registry foundation
+edge crypto texts
+edge fido2 crypto
+edge fido2 linux
+edge fido2 texts

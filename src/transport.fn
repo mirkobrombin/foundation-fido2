@@ -1,0 +1,347 @@
+package fido2
+
+import linux
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+// Carries CTAP2 messages to a security key and back.
+contract Transport {
+    // Sends a request, a command byte and its CBOR parameters, and returns
+    // the answer, a status byte and its CBOR body.
+    fn CBOR(&self, request bytes.Bytes) Result<own bytes.Bytes, Error>
+
+    // Lets the key go.
+    fn Close(&self) void
+}
+
+// Lists the hidraw devices below a sysfs root whose report descriptor
+// carries the FIDO usage page, as `/dev/hidrawN` paths sorted by name.
+fn Devices(sysfs String) texts.List {
+    var out = texts.NewList()
+    const directory = sysfs + "/class/hidraw"
+    const opened = fs.OpenDir(directory) else {
+        return out
+    }
+    var reader = opened
+    var names = texts.NewList()
+    while true {
+        const next = reader.Next() else {
+            break
+        }
+        match next {
+            Some(name): {
+                if texts.Slice(name, 0, 6) == "hidraw" {
+                    names.Append(text.Copy(name))
+                }
+            }
+            None: {
+                break
+            }
+        }
+    }
+    match reader.Close() {
+        Ok(closed): {}
+        // A directory that fails to close was still read in full.
+        Err(problem): {}
+    }
+    const sorted = names.Sorted()
+    var index = 0
+    while index < sorted.Len() {
+        const name = sorted.At(index)
+        index += 1
+        const path = directory + "/" + name + "/device/report_descriptor"
+        const descriptor = fs.ReadBytesSync(path, 4096) else {
+            continue
+        }
+        if fidoUsage(descriptor) {
+            out.Append("/dev/" + name)
+        }
+    }
+    out
+}
+
+fn fidoUsage(descriptor bytes.Bytes) bool {
+    const size = lengthOf(descriptor)
+    if size < 3 return false
+    var at u64 = 0
+    while at + 3 <= size {
+        const matched = byteOf(descriptor, at) == 6 &&
+            byteOf(descriptor, at + 1) == 208 &&
+            byteOf(descriptor, at + 2) == 241
+        if matched return true
+        at += 1
+    }
+    false
+}
+
+// A security key on a hidraw device, speaking CTAPHID with 64-byte reports.
+struct HID implements Transport {
+    descriptor i32
+    channel u64
+    // Holds how long a request may wait for the key, in milliseconds.
+    Timeout i64
+
+    fn packet(
+        self,
+        command u64,
+        data bytes.Bytes,
+        from u64,
+        initial bool
+    ) String {
+        var out = "00" + bigEndian(self.channel, 4) + byteHex(command)
+        var room u64 = 59
+        if initial {
+            out += bigEndian(lengthOf(data), 2)
+            room = 57
+        }
+        var used u64 = 0
+        while used < room {
+            if from + used < lengthOf(data) {
+                out += byteHex(byteOf(data, from + used))
+            } else {
+                out += "00"
+            }
+            used += 1
+        }
+        out
+    }
+
+    fn write(self, hex String) Result<void, Error> {
+        const data = texts.FromHex(hex) else {
+            return .Err(failed("fido2: out of memory"))
+        }
+        const written = linux.WriteSome(self.descriptor, data) else problem {
+            return .Err(failed(linux.Describe(problem)))
+        }
+        if written != 65 return .Err(failed("short write"))
+        .Ok
+    }
+
+    fn send(self, command u64, data bytes.Bytes) Result<void, Error> {
+        const size = lengthOf(data)
+        if size > 7609 return .Err(failed("fido2: message too long"))
+        match self.write(self.packet(command, data, 0, true)) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        var sent u64 = 57
+        var sequence u64 = 0
+        while sent < size {
+            match self.write(self.packet(sequence, data, sent, false)) {
+                Ok: {}
+                Err(problem): {
+                    return .Err(problem)
+                }
+            }
+            sent += 59
+            sequence += 1
+        }
+        .Ok
+    }
+
+    fn read(self, wait i64) Result<own bytes.Bytes, Error> {
+        const poller = linux.NewPoller() else problem {
+            return .Err(failed(linux.Describe(problem)))
+        }
+        poller.Watch(self.descriptor, 1) else problem {
+            return .Err(failed(linux.Describe(problem)))
+        }
+        const deadline = nowMilliseconds() + wait
+        while true {
+            const left = deadline - nowMilliseconds()
+            if left <= 0 return .Err(.Timeout)
+            const ready = poller.Wait(left) else problem {
+                return .Err(failed(linux.Describe(problem)))
+            }
+            if ready.TimedOut return .Err(.Timeout)
+            const report = linux.ReadSome(self.descriptor, 64) else problem {
+                return .Err(failed(linux.Describe(problem)))
+            }
+            const count = lengthOf(report)
+            if count >= 7 && bigEndianAt(report, 0, 4) == self.channel {
+                return .Ok(report)
+            }
+        }
+        .Err(.Timeout)
+    }
+
+    fn receive(self, wait i64) Result<own frame, Error> {
+        const first = match self.read(wait) {
+            Ok(read): read
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        const command = byteOf(first, 4)
+        if (command & 128) == 0 {
+            return .Err(failed("fido2: continuation packet out of order"))
+        }
+        const size = bigEndianAt(first, 5, 2)
+        var hex = texts.Hex(clipped(first, 7, size))
+        var have = lengthOf(clipped(first, 7, size))
+        var sequence u64 = 0
+        while have < size {
+            const next = match self.read(wait) {
+                Ok(read): read
+                Err(problem): {
+                    return .Err(problem)
+                }
+            }
+            if byteOf(next, 4) != sequence {
+                return .Err(failed("fido2: packet sequence broken"))
+            }
+            const piece = clipped(next, 5, size - have)
+            hex += texts.Hex(piece)
+            have += lengthOf(piece)
+            sequence += 1
+        }
+        const data = texts.FromHex(hex) else {
+            return .Err(failed("fido2: out of memory"))
+        }
+        .Ok(own frame { command = command data = data })
+    }
+
+    fn cancel(self) void {
+        match self.send(145, bytes.FromText("")) {
+            Ok: {}
+            // The request already failed; a lost cancel changes nothing.
+            Err(problem): {}
+        }
+    }
+
+    // Sends a CTAP2 request and waits for its answer, skipping keepalives,
+    // and cancels it when the key stays silent.
+    fn CBOR(&self, request bytes.Bytes) Result<own bytes.Bytes, Error> {
+        match self.send(144, request) {
+            Ok: {}
+            Err(problem): {
+                return .Err(problem)
+            }
+        }
+        const deadline = nowMilliseconds() + self.Timeout
+        while nowMilliseconds() < deadline {
+            const received = self.receive(deadline - nowMilliseconds())
+            const answer = match received {
+                Ok(read): read
+                Err(problem): {
+                    if isTimeout(problem) {
+                        self.cancel()
+                    }
+                    return .Err(problem)
+                }
+            }
+            if answer.command == 187 continue
+            if answer.command == 191 {
+                if lengthOf(answer.data) > 0 {
+                    const code = hexByte(byteOf(answer.data, 0))
+                    return .Err(failed("fido2: transport error 0x" + code))
+                }
+                return .Err(failed("fido2: transport error"))
+            }
+            if answer.command == 144 {
+                const size = lengthOf(answer.data)
+                const copied = answer.data.Slice(0, size) else {
+                    return .Err(.Malformed)
+                }
+                return .Ok(copied)
+            }
+        }
+        self.cancel()
+        .Err(.Timeout)
+    }
+
+    // Closes the device.
+    fn Close(&self) void {
+        if self.descriptor >= 0 {
+            linux.CloseDescriptor(self.descriptor)
+            self.descriptor = 0 - 1
+        }
+    }
+}
+
+struct frame {
+    command u64
+    data own bytes.Bytes
+}
+
+fn isTimeout(error Error) bool {
+    match error {
+        Timeout: true
+        _: false
+    }
+}
+
+fn clipped(data bytes.Bytes, from u64, most u64) own bytes.Bytes {
+    var end = from + most
+    if end > lengthOf(data) {
+        end = lengthOf(data)
+    }
+    if from >= end return bytes.FromText("")
+    const cut = data.Slice(from, end) else {
+        return bytes.FromText("")
+    }
+    cut
+}
+
+fn bigEndianAt(data bytes.Bytes, at u64, count u64) u64 {
+    var value u64 = 0
+    var index u64 = 0
+    while index < count {
+        value = (value << 8) | byteOf(data, at + index)
+        index += 1
+    }
+    value
+}
+
+fn nowMilliseconds() i64 {
+    const micro = i64.From(linux.MonotonicMicroseconds()) else {
+        return 0
+    }
+    micro / 1000
+}
+
+// Opens a hidraw device and asks the key for a channel of its own.
+fn OpenHID(path String) Result<own HID, Error> {
+    const descriptor = linux.OpenToUpdate(path) else problem {
+        return .Err(failed(linux.Describe(problem)))
+    }
+    OpenHIDDescriptor(descriptor)
+}
+
+// Takes an open hidraw descriptor, closed when the HID goes away, and asks
+// the key for a channel of its own.
+fn OpenHIDDescriptor(descriptor i32) Result<own HID, Error> {
+    var device = own HID {
+        descriptor = descriptor
+        channel = 4294967295
+        Timeout = 30000
+    }
+    const nonce = random(8)
+    match device.send(134, nonce) {
+        Ok: {}
+        Err(problem): {
+            device.Close()
+            return .Err(problem)
+        }
+    }
+    while true {
+        const answer = match device.receive(2000) {
+            Ok(read): read
+            Err(problem): {
+                device.Close()
+                return .Err(problem)
+            }
+        }
+        const sameNonce = lengthOf(answer.data) >= 17 &&
+            texts.Hex(clipped(answer.data, 0, 8)) == texts.Hex(nonce)
+        if answer.command == 134 && sameNonce {
+            device.channel = bigEndianAt(answer.data, 8, 4)
+            return .Ok(device)
+        }
+    }
+    .Err(.Timeout)
+}

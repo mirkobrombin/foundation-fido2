@@ -1,0 +1,69 @@
+package fido2
+
+import std.text
+import texts
+
+// Tells why talking to a security key failed.
+enum Error {
+    // A message was not CBOR the way CTAP2 writes it.
+    Malformed
+    // The key holds no credential for any of the IDs asked for.
+    NoCredential
+    // The person did not touch the key, or turned it down.
+    Denied
+    // The key wants its PIN.
+    PINRequired
+    // The PIN was wrong.
+    PINInvalid
+    // Too many wrong PINs: the key refuses until it is reset.
+    PINBlocked
+    // The key cannot keep a secret with the hmac-secret extension.
+    NoHmacSecret
+    // The key already holds one of the credentials it was told to avoid.
+    Excluded
+    // The key did not answer in time.
+    Timeout
+    // The key answered with another CTAP2 status.
+    Status(code u64)
+    // The transport or a local step failed.
+    Failed(reason String)
+}
+
+fn hexByte(value u64) String {
+    const digits = "0123456789abcdef"
+    const high = value >> 4
+    const low = value & 15
+    texts.Slice(digits, high, high + 1) + texts.Slice(digits, low, low + 1)
+}
+
+// Says in words what went wrong, as the Go original says it.
+fn Describe(error Error) String {
+    match error {
+        Malformed: "malformed CBOR"
+        NoCredential: "this security key is not registered with the Key"
+        Denied: "the security key was not touched"
+        PINRequired: "the security key needs its PIN"
+        PINInvalid: "wrong security key PIN"
+        PINBlocked: "the security key PIN is blocked"
+        NoHmacSecret: "this security key cannot keep a secret for the Key"
+        Excluded: "this security key is already registered with the Key"
+        Timeout: "the security key did not answer"
+        Status(code): "security key error 0x" + hexByte(code)
+        Failed(reason): text.Copy(reason)
+    }
+}
+
+// Maps a CTAP2 status byte to an error.
+fn statusError(code u64) Error {
+    if code == 46 return .NoCredential
+    if code == 39 || code == 47 return .Denied
+    if code == 25 return .Excluded
+    if code == 54 return .PINRequired
+    if code == 49 return .PINInvalid
+    if code == 50 || code == 52 return .PINBlocked
+    .Status(code)
+}
+
+fn failed(reason String) Error {
+    .Failed(text.Copy(reason))
+}

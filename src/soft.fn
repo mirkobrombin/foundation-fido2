@@ -1,0 +1,493 @@
+package fido2
+
+import crypto
+import std.bytes
+import std.text
+import texts
+
+// A security key made of software, speaking CTAP2 with the hmac-secret
+// extension and PIN protocols 1 and 2, for tests of code that talks to
+// security keys.
+struct Soft implements Transport {
+    // Holds the PIN the key wants; empty when it has none.
+    PIN String
+    // Makes the key refuse every touch.
+    Deny bool
+    // Makes the key offer PIN protocol 1 only.
+    ProtocolOne bool
+    // Counts the requests the key answered.
+    Requests u64
+    agreement own crypto.P256Key
+    token own bytes.Bytes
+    ids texts.List
+    parties texts.List
+    randoms texts.List
+    scalars texts.List
+    counter u64
+
+    // Answers a CTAP2 request.
+    fn CBOR(&self, request bytes.Bytes) Result<own bytes.Bytes, Error> {
+        self.Requests += 1
+        const size = lengthOf(request)
+        if size == 0 return .Ok(status(1))
+        const command = byteOf(request, 0)
+        var body = emptyMap()
+        if size > 1 {
+            const rest = part(request, 1, size) else {
+                return .Ok(status(18))
+            }
+            match Decode(rest) {
+                Ok(read): {
+                    if !read.IsMap(read.Root) return .Ok(status(18))
+                    body = read
+                }
+                Err(problem): {
+                    return .Ok(status(18))
+                }
+            }
+        }
+        if command == 4 return .Ok(self.info())
+        if command == 6 return .Ok(self.clientPIN(body))
+        if command == 1 return .Ok(self.makeCredential(body))
+        if command == 2 return .Ok(self.getAssertion(body))
+        .Ok(status(1))
+    }
+
+    // Lets the key go.
+    fn Close(&self) void {}
+
+    fn info(self) own bytes.Bytes {
+        var versions = NewList()
+        versions.Add(EncodeText("FIDO_2_0"))
+        versions.Add(EncodeText("FIDO_2_1"))
+        var extensions = NewList()
+        extensions.Add(EncodeText("hmac-secret"))
+        var options = NewMap()
+        options.AddText("rk", EncodeBool(false))
+        options.AddText("up", EncodeBool(true))
+        options.AddText("clientPin", EncodeBool(self.PIN != ""))
+        options.AddText("pinUvAuthToken", EncodeBool(true))
+        var protocols = NewList()
+        if !self.ProtocolOne {
+            protocols.Add(EncodeInt(2))
+        }
+        protocols.Add(EncodeInt(1))
+        var answer = NewMap()
+        answer.AddInt(1, versions.Done())
+        answer.AddInt(2, extensions.Done())
+        answer.AddInt(3, EncodeBytes(zeros(16)))
+        answer.AddInt(4, options.Done())
+        answer.AddInt(6, protocols.Done())
+        success(answer.Done())
+    }
+
+    fn shared(
+        self,
+        protocol Protocol,
+        message Message,
+        peer Option<Item>
+    ) Option<own bytes.Bytes> {
+        const item = match peer {
+            Some(read): read
+            None: {
+                return .None
+            }
+        }
+        const point = pointOf(message, item) else {
+            return .None
+        }
+        const secret = self.agreement.Agree(point) else {
+            return .None
+        }
+        const derived = protocol.Kdf(secret) else {
+            return .None
+        }
+        .Some(derived)
+    }
+
+    fn clientPIN(&self, message Message) own bytes.Bytes {
+        const root = message.Root
+        const protocol = protocolIn(message, message.Find(root, 1))
+        const asked = intIn(message, message.Find(root, 2))
+        if asked == 2 {
+            var answer = NewMap()
+            answer.AddInt(1, coseKey(self.agreement.Point))
+            return success(answer.Done())
+        }
+        if asked != 5 && asked != 9 return status(2)
+        if self.PIN == "" return status(53)
+        const peer = message.Find(root, 3)
+        const secret = match self.shared(protocol, message, peer) {
+            Some(read): read
+            None: {
+                return status(18)
+            }
+        }
+        const sealed = match bytesAt(message, root, 6) {
+            Some(read): read
+            None: bytes.FromText("")
+        }
+        const wanted = match sha256(bytes.FromText(self.PIN)) {
+            Ok(read): read
+            Err(problem): {
+                return status(18)
+            }
+        }
+        const half = part(wanted, 0, 16) else {
+            return status(18)
+        }
+        const opened = match protocol.Decrypt(secret, sealed) {
+            Ok(read): read
+            Err(problem): {
+                return status(49)
+            }
+        }
+        if texts.Hex(opened) != texts.Hex(half) return status(49)
+        self.token = random(32)
+        const sealedToken = match protocol.Encrypt(secret, self.token) {
+            Ok(read): read
+            Err(problem): {
+                return status(18)
+            }
+        }
+        var answer = NewMap()
+        answer.AddInt(2, EncodeBytes(sealedToken))
+        success(answer.Done())
+    }
+
+    fn authData(
+        &self,
+        party String,
+        flags u64,
+        attested String,
+        extensions String
+    ) own bytes.Bytes {
+        self.counter += 1
+        var bits = flags | 1
+        if attested != "" {
+            bits = bits | 64
+        }
+        if extensions != "" {
+            bits = bits | 128
+        }
+        const hex = party + byteHex(bits) + bigEndian(self.counter, 4) +
+            attested + extensions
+        const made = texts.FromHex(hex) else {
+            return bytes.FromText("")
+        }
+        made
+    }
+
+    fn findCredential(
+        self,
+        message Message,
+        list Option<Item>,
+        party String
+    ) i32 {
+        const item = match list {
+            Some(read): read
+            None: {
+                return 0 - 1
+            }
+        }
+        if !message.IsList(item) return 0 - 1
+        var elements = message.Elements(item)
+        while elements.Next(message) {
+            const id = match message.FindText(elements.Item, "id") {
+                Some(value): match message.Bytes(value) {
+                    Some(read): texts.Hex(read)
+                    None: ""
+                }
+                None: ""
+            }
+            const found = self.ids.Find(id)
+            if found >= 0 && self.parties.At(found) == party return found
+        }
+        0 - 1
+    }
+
+    fn makeCredential(&self, message Message) own bytes.Bytes {
+        const root = message.Root
+        const challenge = match bytesAt(message, root, 1) {
+            Some(read): read
+            None: bytes.FromText("")
+        }
+        const party = partyOf(message, message.Find(root, 2))
+        if lengthOf(challenge) != 32 || party == "" return status(20)
+        var flags u64 = 0
+        if self.PIN != "" {
+            const proof = match bytesAt(message, root, 8) {
+                Some(read): read
+                None: {
+                    return status(54)
+                }
+            }
+            const protocol = protocolIn(message, message.Find(root, 9))
+            const expected = protocol.Authenticate(self.token, challenge)
+            if texts.Hex(proof) != texts.Hex(expected) return status(51)
+            flags = 4
+        }
+        const partyHash = hashHex(party)
+        if self.findCredential(message, message.Find(root, 5), partyHash) >= 0 {
+            return status(25)
+        }
+        if self.Deny return status(39)
+        const wantSecret = secretWanted(message, message.Find(root, 6))
+        const key = crypto.NewP256Key() else {
+            return status(18)
+        }
+        const id = random(48)
+        self.ids.Append(texts.Hex(id))
+        self.parties.Append(text.Copy(partyHash))
+        self.randoms.Append(texts.Hex(random(32)))
+        self.scalars.Append(texts.Hex(key.Scalar))
+        var publicKey = NewMap()
+        publicKey.AddInt(1, EncodeInt(2))
+        publicKey.AddInt(3, EncodeInt(0 - 7))
+        publicKey.AddInt(0 - 1, EncodeInt(1))
+        const x = part(key.Point, 1, 33) else {
+            return status(18)
+        }
+        const y = part(key.Point, 33, 65) else {
+            return status(18)
+        }
+        publicKey.AddInt(0 - 2, EncodeBytes(x))
+        publicKey.AddInt(0 - 3, EncodeBytes(y))
+        const attested = texts.Hex(zeros(16)) + bigEndian(lengthOf(id), 2) +
+            texts.Hex(id) + publicKey.Done().Hex()
+        var extensions = ""
+        if wantSecret {
+            var out = NewMap()
+            out.AddText("hmac-secret", EncodeBool(true))
+            extensions = out.Done().Hex()
+        }
+        const data = self.authData(partyHash, flags, attested, extensions)
+        var answer = NewMap()
+        answer.AddInt(1, EncodeText("none"))
+        answer.AddInt(2, EncodeBytes(data))
+        answer.AddInt(3, NewMap().Done())
+        success(answer.Done())
+    }
+
+    fn getAssertion(&self, message Message) own bytes.Bytes {
+        const root = message.Root
+        const party = match message.Find(root, 1) {
+            Some(item): match message.Text(item) {
+                Some(read): read
+                None: ""
+            }
+            None: ""
+        }
+        const challenge = match bytesAt(message, root, 2) {
+            Some(read): read
+            None: bytes.FromText("")
+        }
+        const partyHash = hashHex(party)
+        const allowed = message.Find(root, 3)
+        const index = self.findCredential(message, allowed, partyHash)
+        if index < 0 return status(46)
+        if self.Deny return status(39)
+        var extensions = ""
+        match message.Find(root, 4) {
+            Some(item): {
+                const made = self.secretAnswer(message, item, index)
+                match made {
+                    Ok(hex): {
+                        extensions = hex
+                    }
+                    Err(code): {
+                        return status(code)
+                    }
+                }
+            }
+            None: {}
+        }
+        const data = self.authData(partyHash, 0, "", extensions)
+        const signed = texts.Hex(data) + texts.Hex(challenge)
+        const signedBytes = texts.FromHex(signed) else {
+            return status(18)
+        }
+        const digest = match sha256(signedBytes) {
+            Ok(read): read
+            Err(problem): {
+                return status(18)
+            }
+        }
+        const scalar = texts.FromHex(self.scalars.At(index)) else {
+            return status(18)
+        }
+        const key = crypto.P256KeyOf(scalar) else {
+            return status(18)
+        }
+        const raw = key.Sign(digest) else {
+            return status(18)
+        }
+        const signature = crypto.SignatureDER(raw) else {
+            return status(18)
+        }
+        const id = texts.FromHex(self.ids.At(index)) else {
+            return status(18)
+        }
+        var answer = NewMap()
+        answer.AddInt(1, credential(id))
+        answer.AddInt(2, EncodeBytes(data))
+        answer.AddInt(3, EncodeBytes(signature))
+        success(answer.Done())
+    }
+
+    fn secretAnswer(
+        self,
+        message Message,
+        item Item,
+        index i32
+    ) Result<String, u64> {
+        if !message.IsMap(item) return .Ok("")
+        const found = message.FindText(item, "hmac-secret")
+        const secret = match found {
+            Some(read): read
+            None: {
+                return .Ok("")
+            }
+        }
+        if !message.IsMap(secret) return .Ok("")
+        const protocol = protocolIn(message, message.Find(secret, 4))
+        const peer = message.Find(secret, 1)
+        const shared = match self.shared(protocol, message, peer) {
+            Some(read): read
+            None: {
+                return .Err(18)
+            }
+        }
+        const sealed = match bytesAt(message, secret, 2) {
+            Some(read): read
+            None: bytes.FromText("")
+        }
+        const check = match bytesAt(message, secret, 3) {
+            Some(read): read
+            None: bytes.FromText("")
+        }
+        const expected = protocol.Authenticate(shared, sealed)
+        if texts.Hex(check) != texts.Hex(expected) return .Err(51)
+        const salts = protocol.Decrypt(shared, sealed) else {
+            return .Err(18)
+        }
+        const count = lengthOf(salts)
+        if count != 32 && count != 64 return .Err(18)
+        const seed = texts.FromHex(self.randoms.At(index)) else {
+            return .Err(18)
+        }
+        var out = ""
+        var at u64 = 0
+        while at < count {
+            const salt = part(salts, at, at + 32) else {
+                return .Err(18)
+            }
+            const mac = bytes.HmacSha256(seed, salt) else {
+                return .Err(18)
+            }
+            out += texts.Hex(mac)
+            at += 32
+        }
+        const plain = texts.FromHex(out) else {
+            return .Err(18)
+        }
+        const sealedOut = protocol.Encrypt(shared, plain) else {
+            return .Err(18)
+        }
+        var extensions = NewMap()
+        extensions.AddText("hmac-secret", EncodeBytes(sealedOut))
+        .Ok(extensions.Done().Hex())
+    }
+}
+
+fn status(code u64) own bytes.Bytes {
+    const made = texts.FromHex(byteHex(code)) else {
+        return bytes.FromText("")
+    }
+    made
+}
+
+fn success(body Encoded) own bytes.Bytes {
+    const made = texts.FromHex("00" + body.hex) else {
+        return bytes.FromText("")
+    }
+    made
+}
+
+fn intIn(message Message, found Option<Item>) i64 {
+    match found {
+        Some(item): match message.Int(item) {
+            Some(value): value
+            None: 0 - 1
+        }
+        None: 0 - 1
+    }
+}
+
+fn protocolIn(message Message, found Option<Item>) Protocol {
+    if intIn(message, found) == 2 return Protocol { Version = 2 }
+    Protocol { Version = 1 }
+}
+
+fn partyOf(message Message, found Option<Item>) String {
+    const item = match found {
+        Some(read): read
+        None: {
+            return ""
+        }
+    }
+    if !message.IsMap(item) return ""
+    match message.FindText(item, "id") {
+        Some(value): match message.Text(value) {
+            Some(read): read
+            None: ""
+        }
+        None: ""
+    }
+}
+
+fn secretWanted(message Message, found Option<Item>) bool {
+    const item = match found {
+        Some(read): read
+        None: {
+            return false
+        }
+    }
+    if !message.IsMap(item) return false
+    match message.FindText(item, "hmac-secret") {
+        Some(value): match message.Bool(value) {
+            Some(read): read
+            None: false
+        }
+        None: false
+    }
+}
+
+fn hashHex(value String) String {
+    match sha256(bytes.FromText(value)) {
+        Ok(digest): texts.Hex(digest)
+        Err(problem): ""
+    }
+}
+
+// Makes a software security key with no PIN and no credentials.
+fn NewSoft() Result<own Soft, Error> {
+    const agreement = crypto.NewP256Key() else {
+        return .Err(failed("fido2: no randomness"))
+    }
+    .Ok(
+        own Soft {
+        PIN = ""
+        Deny = false
+        ProtocolOne = false
+        Requests = 0
+        agreement = agreement
+        token = random(32)
+        ids = texts.NewList()
+        parties = texts.NewList()
+        randoms = texts.NewList()
+        scalars = texts.NewList()
+        counter = 0
+    }
+    )
+}

@@ -1,0 +1,378 @@
+package fido2
+
+import std.bytes
+import std.text
+import texts
+
+// Tells what a CBOR item is.
+enum Kind {
+    // An integer.
+    Int
+    // A byte string.
+    Bytes
+    // A text string.
+    Text
+    // An array.
+    List
+    // A map.
+    Map
+    // `true` or `false`.
+    Bool
+    // `null` or `undefined`.
+    Null
+}
+
+// Marks an item in a decoded message.
+struct Item {
+    start u64
+    end u64
+    major u64
+    value u64
+    body u64
+}
+
+// A CBOR message checked as the Go original checks it: at most 16 levels,
+// integers up to 2^62, map keys that are integers or text, and no tags or
+// floating point numbers. Bytes after the first item are allowed.
+struct Message {
+    data own bytes.Bytes
+    size u64
+    // Holds the first item.
+    Root Item
+    // Tells where the first item ends.
+    End u64
+
+    fn byteAt(self, at u64) u64 {
+        if at >= self.size return 0
+        const value = self.data.At(at) else {
+            return 0
+        }
+        value
+    }
+
+    fn number(self, at u64, count u64) u64 {
+        var value u64 = 0
+        var index u64 = 0
+        while index < count {
+            value = (value << 8) | self.byteAt(at + index)
+            index += 1
+        }
+        value
+    }
+
+    // Reads the head of an item; found is false when it is cut short or
+    // uses a length form Go refuses.
+    fn headAt(self, at u64) Option<Item> {
+        if at >= self.size return .None
+        const first = self.byteAt(at)
+        const info = first & 31
+        const major = first >> 5
+        if info < 24 {
+            return .Some(
+                Item {
+                start = at
+                end = at + 1
+                major = major
+                value = info
+                body = at + 1
+            }
+            )
+        }
+        if info > 27 return .None
+        var width u64 = 1
+        if info == 25 {
+            width = 2
+        }
+        if info == 26 {
+            width = 4
+        }
+        if info == 27 {
+            width = 8
+        }
+        if self.size - (at + 1) < width return .None
+        const value = self.number(at + 1, width)
+        .Some(
+            Item {
+            start = at
+            end = at + 1 + width
+            major = major
+            value = value
+            body = at + 1 + width
+        }
+        )
+    }
+
+    // Measures the item at an offset, checking it as Go's decode does, and
+    // gives where it ends.
+    fn measure(self, at u64, depth u64) Option<Item> {
+        if depth > 16 return .None
+        const found = self.headAt(at)
+        const item = match found {
+            Some(read): read
+            None: {
+                return .None
+            }
+        }
+        if item.major == 4 || item.major == 5 {
+            if item.value > self.size - item.body return .None
+            return self.measureContainer(item, depth)
+        }
+        self.measureScalar(item)
+    }
+
+    fn measureScalar(self, item Item) Option<Item> {
+        if item.major <= 1 {
+            if item.value > 4611686018427387904 return .None
+            return .Some(item)
+        }
+        if item.major == 2 || item.major == 3 {
+            if item.value > self.size - item.body return .None
+            var whole = item
+            whole.end = item.body + item.value
+            return .Some(whole)
+        }
+        const simple = item.major == 7 && item.value >= 20 &&
+            item.value <= 23 && item.body == item.start + 1
+        if simple return .Some(item)
+        .None
+    }
+
+    fn measureContainer(self, item Item, depth u64) Option<Item> {
+        var at = item.body
+        var index u64 = 0
+        while index < item.value {
+            if item.major == 5 {
+                const key = self.measure(at, depth + 1)
+                const keyItem = match key {
+                    Some(read): read
+                    None: {
+                        return .None
+                    }
+                }
+                const usable = keyItem.major <= 1 || keyItem.major == 3
+                if !usable {
+                    return .None
+                }
+                at = keyItem.end
+            }
+            const element = self.measure(at, depth + 1)
+            match element {
+                Some(read): {
+                    at = read.end
+                }
+                None: {
+                    return .None
+                }
+            }
+            index += 1
+        }
+        var whole = item
+        whole.end = at
+        .Some(whole)
+    }
+
+    // Tells what an item is.
+    fn Kind(self, item Item) Kind {
+        if item.major <= 1 return .Int
+        if item.major == 2 return .Bytes
+        if item.major == 3 return .Text
+        if item.major == 4 return .List
+        if item.major == 5 return .Map
+        if item.value == 20 || item.value == 21 return .Bool
+        .Null
+    }
+
+    // Reports whether an item is a map.
+    fn IsMap(self, item Item) bool {
+        item.major == 5
+    }
+
+    // Reports whether an item is an array.
+    fn IsList(self, item Item) bool {
+        item.major == 4
+    }
+
+    // Returns an integer item, or nothing for any other kind.
+    fn Int(self, item Item) Option<i64> {
+        if item.major > 1 return .None
+        const value = i64.From(item.value) else {
+            return .None
+        }
+        if item.major == 0 return .Some(value)
+        .Some(0 - value - 1)
+    }
+
+    // Returns a byte string item, or nothing for any other kind.
+    fn Bytes(self, item Item) Option<own bytes.Bytes> {
+        if item.major != 2 return .None
+        const part = self.data.Slice(item.body, item.end) else {
+            return .None
+        }
+        .Some(part)
+    }
+
+    // Returns a text item, or nothing for any other kind or for text that
+    // is not UTF-8.
+    fn Text(self, item Item) Option<String> {
+        if item.major != 3 return .None
+        const part = self.data.Slice(item.body, item.end) else {
+            return .None
+        }
+        const written = part.Text() else {
+            return .None
+        }
+        .Some(written)
+    }
+
+    // Returns a boolean item, or nothing for any other kind.
+    fn Bool(self, item Item) Option<bool> {
+        if item.major != 7 || (item.value != 20 && item.value != 21) {
+            return .None
+        }
+        .Some(item.value == 21)
+    }
+
+    // Reports whether a text item holds a text, byte for byte.
+    fn TextIs(self, item Item, wanted String) bool {
+        if item.major != 3 || item.end - item.body != text.ByteLen(wanted) {
+            return false
+        }
+        var index u64 = 0
+        while index < item.end - item.body {
+            if self.byteAt(item.body + index) != texts.ByteAt(wanted, index) {
+                return false
+            }
+            index += 1
+        }
+        true
+    }
+
+    // Returns the elements of an array, in order.
+    fn Elements(self, item Item) Elements {
+        Elements { at = item.body left = item.value Item = item }
+    }
+
+    // Returns the members of a map, in order.
+    fn Members(self, item Item) Members {
+        Members { at = item.body left = item.value Key = item Value = item }
+    }
+
+    // Finds the value of an integer key in a map; with keys written twice
+    // the last one counts, as in the Go map it is decoded into.
+    fn Find(self, item Item, key i64) Option<Item> {
+        if item.major != 5 return .None
+        var found = Option<Item>.None
+        var members = self.Members(item)
+        while members.Next(self) {
+            const written = self.Int(members.Key)
+            match written {
+                Some(read): {
+                    if read == key {
+                        found = .Some(members.Value)
+                    }
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    // Finds the value of a text key in a map, the last one written.
+    fn FindText(self, item Item, key String) Option<Item> {
+        if item.major != 5 return .None
+        var found = Option<Item>.None
+        var members = self.Members(item)
+        while members.Next(self) {
+            if self.TextIs(members.Key, key) {
+                found = .Some(members.Value)
+            }
+        }
+        found
+    }
+}
+
+// Walks the elements of an array.
+struct Elements {
+    at u64
+    left u64
+    // Holds the element Next stopped at.
+    Item Item
+}
+
+methods Elements {
+    // Moves to the next element; false after the last one.
+    fn Next(&self, message Message) bool {
+        if self.left == 0 return false
+        const found = message.measure(self.at, 0)
+        match found {
+            Some(read): {
+                self.Item = read
+                self.at = read.end
+                self.left -= 1
+                true
+            }
+            None: false
+        }
+    }
+}
+
+// Walks the members of a map.
+struct Members {
+    at u64
+    left u64
+    // Holds the key of the member Next stopped at.
+    Key Item
+    // Holds its value.
+    Value Item
+}
+
+methods Members {
+    // Moves to the next member; false after the last one.
+    fn Next(&self, message Message) bool {
+        if self.left == 0 return false
+        const key = message.measure(self.at, 0)
+        const keyItem = match key {
+            Some(read): read
+            None: {
+                return false
+            }
+        }
+        const value = message.measure(keyItem.end, 0)
+        match value {
+            Some(read): {
+                self.Key = keyItem
+                self.Value = read
+                self.at = read.end
+                self.left -= 1
+                true
+            }
+            None: false
+        }
+    }
+}
+
+// Decodes the first CBOR item of some bytes as the Go original does. The
+// error is Go's ErrCBOR.
+fn Decode(data bytes.Bytes) Result<own Message, Error> {
+    const size = data.Len() else {
+        return .Err(.Malformed)
+    }
+    const copied = data.Slice(0, size) else {
+        return .Err(.Malformed)
+    }
+    var message = own Message {
+        data = copied
+        size = size
+        Root = Item { start = 0 end = 0 major = 7 value = 22 body = 0 }
+        End = 0
+    }
+    const found = message.measure(0, 0)
+    match found {
+        Some(root): {
+            message.Root = root
+            message.End = root.end
+            .Ok(message)
+        }
+        None: .Err(.Malformed)
+    }
+}

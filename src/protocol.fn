@@ -1,0 +1,252 @@
+package fido2
+
+import crypto
+import std.bytes
+import texts
+
+// A PIN/UV auth protocol of CTAP2: version 1 or 2.
+struct Protocol {
+    // Holds the version number, 1 or 2.
+    Version i64
+
+    // Derives the shared secret from the ECDH result.
+    fn Kdf(self, shared bytes.Bytes) Result<own bytes.Bytes, Error> {
+        if self.Version == 1 {
+            const digest = sha256(shared) else {
+                return .Err(failed("fido2: hash failed"))
+            }
+            return .Ok(digest)
+        }
+        const salt = zeros(32)
+        const hmacInfo = bytes.FromText("CTAP2 HMAC key")
+        const hmacKey = crypto.Hkdf(shared, salt, hmacInfo, 32) else {
+            return .Err(failed("fido2: key derivation failed"))
+        }
+        const aesInfo = bytes.FromText("CTAP2 AES key")
+        const aesKey = crypto.Hkdf(shared, salt, aesInfo, 32) else {
+            return .Err(failed("fido2: key derivation failed"))
+        }
+        joined(hmacKey, aesKey)
+    }
+
+    // Encrypts with the shared secret: AES-256-CBC, with a zero IV in
+    // version 1 and a random IV written in front in version 2.
+    fn Encrypt(
+        self,
+        key bytes.Bytes,
+        plain bytes.Bytes
+    ) Result<own bytes.Bytes, Error> {
+        if self.Version == 1 {
+            return cbc(key, zeros(16), plain, true)
+        }
+        const iv = crypto.Random(16) else {
+            return .Err(failed("fido2: no randomness"))
+        }
+        const secret = part(key, 32, 64) else {
+            return .Err(failed("fido2: short key"))
+        }
+        match cbc(secret, iv, plain, true) {
+            Ok(sealed): joined(iv, sealed)
+            Err(problem): .Err(problem)
+        }
+    }
+
+    // Decrypts what Encrypt wrote.
+    fn Decrypt(
+        self,
+        key bytes.Bytes,
+        data bytes.Bytes
+    ) Result<own bytes.Bytes, Error> {
+        if self.Version == 1 {
+            return cbc(key, zeros(16), data, false)
+        }
+        const size = lengthOf(data)
+        if size < 16 return .Err(failed("fido2: ciphertext too short"))
+        const secret = part(key, 32, 64) else {
+            return .Err(failed("fido2: short key"))
+        }
+        const iv = part(data, 0, 16) else {
+            return .Err(failed("fido2: ciphertext too short"))
+        }
+        const body = part(data, 16, size) else {
+            return .Err(failed("fido2: ciphertext too short"))
+        }
+        cbc(secret, iv, body, false)
+    }
+
+    // Authenticates a message: HMAC-SHA-256, cut to 16 bytes in version 1.
+    fn Authenticate(
+        self,
+        key bytes.Bytes,
+        message bytes.Bytes
+    ) own bytes.Bytes {
+        if self.Version != 1 {
+            const first = part(key, 0, 32) else {
+                return bytes.FromText("")
+            }
+            const tag = bytes.HmacSha256(first, message) else {
+                return bytes.FromText("")
+            }
+            return tag
+        }
+        const tag = bytes.HmacSha256(key, message) else {
+            return bytes.FromText("")
+        }
+        const cut = part(tag, 0, 16) else {
+            return bytes.FromText("")
+        }
+        cut
+    }
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else {
+        return 0
+    }
+    size
+}
+
+fn zeros(count u64) own bytes.Bytes {
+    var hex = ""
+    var index u64 = 0
+    while index < count {
+        hex += "00"
+        index += 1
+    }
+    const made = texts.FromHex(hex) else {
+        return bytes.FromText("")
+    }
+    made
+}
+
+fn part(data bytes.Bytes, start u64, end u64) Result<own bytes.Bytes, Error> {
+    const cut = data.Slice(start, end) else {
+        return .Err(failed("fido2: out of range"))
+    }
+    .Ok(cut)
+}
+
+fn joined(
+    first bytes.Bytes,
+    second bytes.Bytes
+) Result<own bytes.Bytes, Error> {
+    const made = texts.FromHex(texts.Hex(first) + texts.Hex(second)) else {
+        return .Err(failed("fido2: out of memory"))
+    }
+    .Ok(made)
+}
+
+fn sha256(data bytes.Bytes) Result<own bytes.Bytes, Error> {
+    var hasher = bytes.NewSha256()
+    hasher.WriteBytes(data) else {
+        return .Err(failed("fido2: hash failed"))
+    }
+    const digest = hasher.Finish() else {
+        return .Err(failed("fido2: hash failed"))
+    }
+    .Ok(digest)
+}
+
+fn cbc(
+    key bytes.Bytes,
+    iv bytes.Bytes,
+    data bytes.Bytes,
+    encrypt bool
+) Result<own bytes.Bytes, Error> {
+    if lengthOf(data) % 16 != 0 {
+        return .Err(failed("fido2: data is not a whole number of blocks"))
+    }
+    if encrypt {
+        const sealed = crypto.EncryptCBC(key, iv, data) else {
+            return .Err(failed("fido2: encryption failed"))
+        }
+        return .Ok(sealed)
+    }
+    const opened = crypto.DecryptCBC(key, iv, data) else {
+        return .Err(failed("fido2: decryption failed"))
+    }
+    .Ok(opened)
+}
+
+// Writes a P-256 public point as the COSE key CTAP2 exchanges.
+fn coseKey(point bytes.Bytes) Encoded {
+    var map = NewMap()
+    map.AddInt(1, EncodeInt(2))
+    map.AddInt(3, EncodeInt(0 - 25))
+    map.AddInt(0 - 1, EncodeInt(1))
+    const x = part(point, 1, 33) else {
+        return EncodeNull()
+    }
+    const y = part(point, 33, 65) else {
+        return EncodeNull()
+    }
+    map.AddInt(0 - 2, EncodeBytes(x))
+    map.AddInt(0 - 3, EncodeBytes(y))
+    map.Done()
+}
+
+// Reads the public point of a COSE key from a map item.
+fn pointOf(message Message, item Item) Result<own bytes.Bytes, Error> {
+    if !message.IsMap(item) {
+        return .Err(failed("fido2: key agreement is not a map"))
+    }
+    const x = bytesAt(message, item, 0 - 2)
+    const y = bytesAt(message, item, 0 - 3)
+    const both = match x {
+        Some(left): match y {
+            Some(right): {
+                if lengthOf(left) != 32 || lengthOf(right) != 32 {
+                    return .Err(failed("fido2: bad key agreement"))
+                }
+                joined(left, right)
+            }
+            None: .Err(failed("fido2: bad key agreement"))
+        }
+        None: .Err(failed("fido2: bad key agreement"))
+    }
+    const coordinates = match both {
+        Ok(read): read
+        Err(problem): {
+            return .Err(problem)
+        }
+    }
+    const point = texts.FromHex("04" + texts.Hex(coordinates)) else {
+        return .Err(failed("fido2: bad key agreement"))
+    }
+    if !crypto.ValidP256Point(point) {
+        return .Err(failed("crypto/ecdh: invalid public key"))
+    }
+    .Ok(point)
+}
+
+fn bytesAt(message Message, item Item, key i64) Option<own bytes.Bytes> {
+    const found = message.Find(item, key)
+    match found {
+        Some(value): message.Bytes(value)
+        None: .None
+    }
+}
+
+// Agrees on a shared secret with a peer point: a fresh key of ours, as a
+// COSE key to send, and the secret derived from it.
+struct Agreement {
+    // Holds our public key, to send to the peer.
+    Cose Encoded
+    // Holds the shared secret.
+    Shared own bytes.Bytes
+}
+
+fn agree(protocol Protocol, peer bytes.Bytes) Result<own Agreement, Error> {
+    const mine = crypto.NewP256Key() else {
+        return .Err(failed("fido2: no randomness"))
+    }
+    const shared = mine.Agree(peer) else {
+        return .Err(failed("crypto/ecdh: invalid public key"))
+    }
+    match protocol.Kdf(shared) {
+        Ok(derived): .Ok(
+            own Agreement { Cose = coseKey(mine.Point) Shared = derived }
+        )
+        Err(problem): .Err(problem)
+    }
+}

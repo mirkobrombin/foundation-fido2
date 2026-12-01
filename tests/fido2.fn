@@ -1,0 +1,272 @@
+package fido2
+
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.text
+import texts
+
+fn hexBytes(value String) own bytes.Bytes {
+    const made = texts.FromHex(value) else {
+        return bytes.FromText("")
+    }
+    made
+}
+
+fn repeated(value String, count i32) String {
+    var out = ""
+    var index = 0
+    while index < count {
+        out += value
+        index += 1
+    }
+    out
+}
+
+fn softKey(pin String) own Soft {
+    const made = NewSoft() else {
+        panic("no software key")
+    }
+    var soft = made
+    soft.PIN = text.Copy(pin)
+    soft
+}
+
+fn register(
+    &soft Soft,
+    pin String,
+    exclude texts.List
+) Result<own bytes.Bytes, Error> {
+    var client = NewClient()
+    client.Register(&soft, "sinty-key", "Sinty Key", pin, exclude)
+}
+
+fn refusal(&soft Soft, pin String, exclude texts.List) String {
+    match register(&soft, pin, exclude) {
+        Ok(id): "registered"
+        Err(problem): Describe(problem)
+    }
+}
+
+
+fn secretHex(
+    &soft Soft,
+    party String,
+    ids texts.List,
+    salt String
+) String {
+    var client = NewClient()
+    match client.Secret(&soft, party, ids, hexBytes(salt)) {
+        Ok(found): texts.Hex(found.Output)
+        Err(problem): "error: " + Describe(problem)
+    }
+}
+
+fn member(message Message, root Item, key i64) String {
+    const found = message.Find(root, key)
+    const item = match found {
+        Some(read): read
+        None: {
+            return "missing"
+        }
+    }
+    match message.Text(item) {
+        Some(written): {
+            return "text " + written
+        }
+        None: {}
+    }
+    match message.Bytes(item) {
+        Some(data): {
+            return "bytes " + texts.Hex(data)
+        }
+        None: {}
+    }
+    match message.Int(item) {
+        Some(value): {
+            return "int " + format.I64(value)
+        }
+        None: {}
+    }
+    if message.IsList(item) return "list"
+    "other"
+}
+
+test "CBOR is written canonically and read as Go reads it" {
+    var list = NewList()
+    list.Add(EncodeInt(0 - 7))
+    list.Add(EncodeText("x"))
+    var map = NewMap()
+    map.AddInt(3, EncodeText("c"))
+    map.AddInt(1, EncodeBytes(hexBytes("0102")))
+    map.AddText("up", EncodeBool(true))
+    map.AddInt(0 - 2, list.Done())
+    map.AddInt(24, EncodeUint(70000))
+    const written = map.Done()
+    expect(texts.Slice(written.Hex(), 2, 4) == "01")
+    const message = Decode(written.Bytes()) else {
+        panic("the map did not decode")
+    }
+    expect(message.End == lengthOf(written.Bytes()))
+    const root = message.Root
+    expect(member(message, root, 3) == "text c")
+    expect(member(message, root, 1) == "bytes 0102")
+    expect(member(message, root, 24) == "int 70000")
+    expect(member(message, root, 0 - 2) == "list")
+    const up = message.FindText(root, "up")
+    const on = match up {
+        Some(item): match message.Bool(item) {
+            Some(value): value
+            None: false
+        }
+        None: false
+    }
+    expect(on)
+    var bad = texts.NewList()
+    bad.Append("5f")
+    bad.Append("4201")
+    bad.Append("a1410001")
+    bad.Append("18")
+    var index = 0
+    while index < bad.Len() {
+        match Decode(hexBytes(bad.At(index))) {
+            Ok(accepted): expect(false)
+            Err(problem): expect(Describe(problem) == "malformed CBOR")
+        }
+        index += 1
+    }
+}
+
+test "a credential registers and gives a stable secret per salt" {
+    var pins = texts.NewList()
+    pins.Append("")
+    pins.Append("4321")
+    var index = 0
+    while index < pins.Len() {
+        var soft = softKey(pins.At(index))
+        var client = NewClient()
+        const id = register(&soft, pins.At(index), texts.NewList()) else {
+            panic("register failed")
+        }
+        const idHex = texts.Hex(id)
+        var ids = texts.NewList()
+        ids.Append(texts.Hex(bytes.FromText("other")))
+        ids.Append(text.Copy(idHex))
+        const salt = repeated("07", 32)
+        const saltBytes = hexBytes(salt)
+        const first = client.Secret(&soft, "sinty-key", ids, saltBytes) else {
+            panic("secret failed")
+        }
+        expect(texts.Hex(first.Used) == idHex)
+        var only = texts.NewList()
+        only.Append(text.Copy(idHex))
+        const again = secretHex(&soft, "sinty-key", only, salt)
+        expect(again == texts.Hex(first.Output))
+        expect(secretHex(&soft, "sinty-key", only, repeated("08", 32)) != again)
+        const elsewhere = secretHex(&soft, "another-rp", only, salt)
+        const unknown = "this security key is not registered with the Key"
+        expect(elsewhere == "error: " + unknown)
+        index += 1
+    }
+}
+
+test "the PIN and the touch are enforced" {
+    var soft = softKey("4321")
+    const none = texts.NewList()
+    expect(refusal(&soft, "", none) == "the security key needs its PIN")
+    expect(refusal(&soft, "0000", none) == "wrong security key PIN")
+    soft.PIN = ""
+    soft.Deny = true
+    expect(refusal(&soft, "", none) == "the security key was not touched")
+}
+
+test "a credential already on the key is refused" {
+    var soft = softKey("")
+    const id = register(&soft, "", texts.NewList()) else {
+        panic("register failed")
+    }
+    var exclude = texts.NewList()
+    exclude.Append(texts.Hex(id))
+    const known = "this security key is already registered with the Key"
+    expect(refusal(&soft, "", exclude) == known)
+}
+
+test "PIN protocols 1 and 2 give the same secret" {
+    var soft = softKey("")
+    soft.ProtocolOne = true
+    const id = register(&soft, "", texts.NewList()) else {
+        panic("register failed")
+    }
+    var ids = texts.NewList()
+    ids.Append(texts.Hex(id))
+    const one = secretHex(&soft, "sinty-key", ids, repeated("00", 32))
+    soft.ProtocolOne = false
+    const two = secretHex(&soft, "sinty-key", ids, repeated("00", 32))
+    expect(text.ByteLen(one) == 64)
+    expect(one == two)
+}
+
+fn descriptor(root String, name String, hex String) void {
+    const base = root + "/class/hidraw/" + name
+    fs.CreateDirectory(base) else {
+        panic("no device directory")
+    }
+    fs.CreateDirectory(base + "/device") else {
+        panic("no device directory")
+    }
+    linux.WriteWhole(base + "/device/report_descriptor", hexBytes(hex)) else {
+        panic("no descriptor")
+    }
+}
+
+test "only hidraw devices with the FIDO usage page are listed" {
+    const root = fs.CreateTempDirectory("testdata", "devices") else {
+        panic("no temporary directory")
+    }
+    fs.CreateDirectory(root + "/class") else {
+        panic("no class directory")
+    }
+    fs.CreateDirectory(root + "/class/hidraw") else {
+        panic("no hidraw directory")
+    }
+    descriptor(root, "hidraw0", "05010906")
+    descriptor(root, "hidraw3", "06d0f10901a101")
+    const found = Devices(root)
+    expect(found.Len() == 1)
+    expect(found.At(0) == "/dev/hidraw3")
+    fs.RemoveTree(root, 64, 8) else {
+        panic("the directory stayed")
+    }
+}
+
+fn exampleSecret(
+    path String,
+    id String,
+    salt bytes.Bytes
+) Result<own bytes.Bytes, Error> {
+    const opened = OpenHID(path) else error {
+        return .Err(error)
+    }
+    var device = opened
+    var client = NewClient()
+    var ids = texts.NewList()
+    ids.Append(text.Copy(id))
+    const found = client.Secret(&device, "example.org", ids, salt) else error {
+        device.Close()
+        return .Err(error)
+    }
+    device.Close()
+    const output = found.Output.Copy() else {
+        return .Err(.Malformed)
+    }
+    .Ok(output)
+}
+
+test "the README example reports a missing device" {
+    const found = exampleSecret("testdata/missing", "00", bytes.FromText(""))
+    match found {
+        Ok(secret): expect(false)
+        Err(problem): expect(Describe(problem) != "")
+    }
+}

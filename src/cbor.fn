@@ -1,0 +1,196 @@
+package fido2
+
+import std.bytes
+import std.format
+import std.text
+import texts
+
+// One value written as CTAP2 canonical CBOR, kept as hexadecimal text so
+// that values can be put together and map keys sorted.
+struct Encoded {
+    hex String
+
+    // Returns the encoded bytes.
+    fn Bytes(self) own bytes.Bytes {
+        const read = texts.FromHex(self.hex) else {
+            return bytes.FromText("")
+        }
+        read
+    }
+
+    // Returns the encoded bytes in hexadecimal.
+    fn Hex(self) String {
+        text.Copy(self.hex)
+    }
+
+    fn size(self) u64 {
+        text.ByteLen(self.hex) / 2
+    }
+}
+
+fn byteHex(value u64) String {
+    const digits = "0123456789abcdef"
+    texts.Slice(digits, value >> 4, (value >> 4) + 1) +
+        texts.Slice(digits, value & 15, (value & 15) + 1)
+}
+
+fn bigEndian(value u64, count u64) String {
+    var out = ""
+    var index = count
+    while index > 0 {
+        index -= 1
+        out += byteHex((value >> (index * 8)) & 255)
+    }
+    out
+}
+
+// Writes the head of an item with the shortest length, as CTAP2 wants.
+fn head(major u64, value u64) String {
+    const top = major << 5
+    if value < 24 return byteHex(top | value)
+    if value <= 255 return byteHex(top | 24) + bigEndian(value, 1)
+    if value <= 65535 return byteHex(top | 25) + bigEndian(value, 2)
+    if value <= 4294967295 return byteHex(top | 26) + bigEndian(value, 4)
+    byteHex(top | 27) + bigEndian(value, 8)
+}
+
+// Encodes a signed integer.
+fn EncodeInt(value i64) Encoded {
+    if value >= 0 {
+        const positive = u64.From(value) else {
+            return Encoded { hex = "f6" }
+        }
+        return Encoded { hex = head(0, positive) }
+    }
+    var negated i64 = 0
+    negated -= value + 1
+    const below = u64.From(negated) else {
+        return Encoded { hex = "f6" }
+    }
+    Encoded { hex = head(1, below) }
+}
+
+// Encodes an unsigned integer.
+fn EncodeUint(value u64) Encoded {
+    Encoded { hex = head(0, value) }
+}
+
+// Encodes a byte string.
+fn EncodeBytes(data bytes.Bytes) Encoded {
+    const size = data.Len() else {
+        return Encoded { hex = "40" }
+    }
+    Encoded { hex = head(2, size) + texts.Hex(data) }
+}
+
+// Encodes a text string.
+fn EncodeText(value String) Encoded {
+    const data = bytes.FromText(value)
+    Encoded { hex = head(3, text.ByteLen(value)) + texts.Hex(data) }
+}
+
+// Encodes `true` or `false`.
+fn EncodeBool(value bool) Encoded {
+    if value return Encoded { hex = "f5" }
+    Encoded { hex = "f4" }
+}
+
+// Encodes `null`.
+fn EncodeNull() Encoded {
+    Encoded { hex = "f6" }
+}
+
+// Puts together an array, element by element.
+struct ListWriter {
+    hex String
+    count u64
+
+    // Adds an element.
+    fn Add(&self, value Encoded) void {
+        self.hex += value.hex
+        self.count += 1
+    }
+
+    // Returns the array.
+    fn Done(self) Encoded {
+        Encoded { hex = head(4, self.count) + self.hex }
+    }
+}
+
+// Starts an empty array.
+fn NewList() ListWriter {
+    ListWriter { hex = "" count = 0 }
+}
+
+// Puts together a map, its keys sorted the CTAP2 canonical way: shorter
+// encodings first, then byte by byte.
+struct MapWriter {
+    keys texts.List
+    values texts.List
+
+    // Adds a member.
+    fn Add(&self, key Encoded, value Encoded) void {
+        self.keys.Append(text.Copy(key.hex))
+        self.values.Append(text.Copy(value.hex))
+    }
+
+    // Adds a member with an integer key.
+    fn AddInt(&self, key i64, value Encoded) void {
+        self.Add(EncodeInt(key), value)
+    }
+
+    // Adds a member with a text key.
+    fn AddText(&self, key String, value Encoded) void {
+        self.Add(EncodeText(key), value)
+    }
+
+    // Returns the map.
+    fn Done(self) Encoded {
+        const count = self.keys.Len()
+        const size = u64.From(count) else {
+            return EncodeNull()
+        }
+        var out = head(5, size)
+        var placed = texts.NewList()
+        while placed.Len() < count {
+            const next = self.smallest(placed)
+            placed.Append(format.I32(next))
+            out += self.keys.At(next) + self.values.At(next)
+        }
+        Encoded { hex = out }
+    }
+
+    fn smallest(self, placed texts.List) i32 {
+        var best = 0 - 1
+        var index = 0
+        while index < self.keys.Len() {
+            const free = !placed.Contains(format.I32(index))
+            const better = best < 0 ||
+                before(self.keys.At(index), self.keys.At(best))
+            if free && better {
+                best = index
+            }
+            index += 1
+        }
+        best
+    }
+}
+
+fn before(left String, right String) bool {
+    const leftSize = text.ByteLen(left)
+    const rightSize = text.ByteLen(right)
+    if leftSize != rightSize return leftSize < rightSize
+    var index u64 = 0
+    while index < leftSize {
+        const a = texts.ByteAt(left, index)
+        const b = texts.ByteAt(right, index)
+        if a != b return a < b
+        index += 1
+    }
+    false
+}
+
+// Starts an empty map.
+fn NewMap() MapWriter {
+    MapWriter { keys = texts.NewList() values = texts.NewList() }
+}
